@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Project Management Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<style>
+body{margin:0;font-family:Arial;background:#f4f6f9}
+header{background:#1f2937;color:white;padding:16px;position:relative}
+.controls{padding:15px}
+select,button{padding:6px;font-size:14px}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:15px;padding:15px}
+.card{background:white;padding:15px;border-radius:8px;box-shadow:0 2px 6px rgba(0,0,0,.1);text-align:center}
+.card h3{margin:0;color:#6b7280;font-size:14px}
+.card p{margin:8px 0 0;font-size:26px;font-weight:bold}
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:15px;padding:15px}
+canvas{background:white;padding:10px;border-radius:8px}
+table{width:100%;border-collapse:collapse;background:white}
+th,td{border:1px solid #ddd;padding:8px;font-size:12px}
+th{background:#1f2937;color:white}
+.error{color:red;padding:15px;font-weight:bold}
+
+.status-Completed{background:#d1fae5}
+.status-On\ Progress{background:#fef3c7}
+.status-Open{background:#e5e7eb}
+.status-Late{background:#fee2e2}
+.critical{border-left:5px solid red;font-weight:bold}
+
+.progress-bar{height:8px;background:#e5e7eb;border-radius:4px}
+.progress-fill{height:100%;background:#2563eb}
+
+@media(max-width:900px){.charts{grid-template-columns:1fr}}
+</style>
+</head>
+
+<body>
+
+<header>
+  <div style="text-align:center">
+    <div style="font-size:22px;font-weight:bold">PROJECT MANAGEMENT DASHBOARD</div>
+    <div style="font-size:14px">SALAK 7 DEVELOPMENT PROJECT</div>
+  </div>
+</header>
+
+<div id="errorBox" class="error"></div>
+
+<div class="controls">
+  Filter Project :
+  <select id="projectFilter"></select>
+  <button onclick="window.print()">📄 Export PDF</button>
+</div>
+
+<div class="kpi">
+  <div class="card"><h3>Total Tasks</h3><p id="total">0</p></div>
+  <div class="card"><h3>Completed</h3><p id="completed">0</p></div>
+  <div class="card"><h3>On Progress</h3><p id="progress">0</p></div>
+  <div class="card"><h3>Late</h3><p id="late">0</p></div>
+</div>
+
+<div class="kpi">
+  <div class="card"><h3>SPI</h3><p id="spi">0</p></div>
+  <div class="card"><h3>CPI</h3><p id="cpi">0</p></div>
+</div>
+
+<div class="charts">
+  <canvas id="statusChart"></canvas>
+  <canvas id="sCurveChart"></canvas>
+</div>
+
+<div style="padding:15px">
+<table id="gantt">
+<tr><th>Description</th><th>Start</th><th>End</th><th>Status</th><th>Progress</th></tr>
+</table>
+</div>
+
+<script>
+/* ===== LINK CSV GOOGLE SHEET KAMU ===== */
+const SHEET_URL =
+"https://docs.google.com/spreadsheets/d/e/2PACX-1vQrhtSU1W4QuE5_qwuLlVxp_yMoCloyycob5A-6CyRA_nfsKU_1RTzw0BqSa0FGOqxrSUumnAcGbPUy/pub?gid=1727943083&single=true&output=csv";
+
+let rawData=[];
+
+/* ===== CSV PARSER AMAN ===== */
+function parseCSV(text){
+  const rows=[];
+  let row=[],cur="",inQuotes=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i],n=text[i+1];
+    if(c=='"'&&inQuotes&&n=='"'){cur+='"';i++}
+    else if(c=='"'){inQuotes=!inQuotes}
+    else if(c==","&&!inQuotes){row.push(cur);cur=""}
+    else if(c=="\n"&&!inQuotes){row.push(cur);rows.push(row);row=[];cur=""}
+    else cur+=c;
+  }
+  row.push(cur);rows.push(row);
+  return rows;
+}
+
+/* ===== LOAD DATA ===== */
+fetch(SHEET_URL)
+.then(r=>r.text())
+.then(csv=>{
+  const rows=parseCSV(csv).slice(1);
+  rows.forEach(c=>{
+    rawData.push({
+      project:c[0],
+      description:c[1],
+      start:new Date(c[2]),
+      end:new Date(c[3]),
+      status:c[4],
+      progress:+c[5],
+      weight:+c[6],
+      critical:c[7]==="YES",
+      plannedCost:+c[8],
+      actualCost:+c[9]
+    });
+  });
+  init();
+})
+.catch(e=>{
+  errorBox.innerText="❌ Gagal load data Google Sheet. Pastikan link CSV publish & online.";
+});
+
+/* ===== INIT ===== */
+function init(){
+  const p=[...new Set(rawData.map(d=>d.project))];
+  projectFilter.innerHTML="<option>ALL</option>"+p.map(x=>`<option>${x}</option>`).join("");
+  projectFilter.onchange=()=>render(projectFilter.value);
+  render("ALL");
+}
+
+/* ===== RENDER DASHBOARD ===== */
+function render(filter){
+  const data=filter==="ALL"?rawData:rawData.filter(d=>d.project===filter);
+
+  total.innerText=data.length;
+  completed.innerText=data.filter(d=>d.status==="Completed").length;
+  progress.innerText=data.filter(d=>d.status==="On Progress").length;
+  late.innerText=data.filter(d=>d.end<new Date()&&d.status!=="Completed").length;
+
+  drawSCurve(data);
+  drawTable(data);
+  calcEVM(data);
+}
+
+/* ===== S-CURVE CHART ===== */
+let sCurveChartObj;
+function drawSCurve(data){
+  sCurveChartObj?.destroy();
+  let p=0,a=0,labels=[],plan=[],act=[];
+  data
+    .sort((a,b)=>a.end-b.end)
+    .forEach(d=>{
+      p+=d.weight;
+      a+=(d.progress/100)*d.weight;
+      labels.push(d.end.toISOString().slice(0,10));
+      plan.push(p);
+      act.push(a);
+    });
+
+  sCurveChartObj=new Chart(sCurveChart,{
+    type:"line",
+    data:{
+      labels,
+      datasets:[
+        {label:"Plan %",data:plan},
+        {label:"Actual %",data:act}
+      ]
+    }
+  });
+}
+
+/* ===== TABLE GANTT ===== */
+function drawTable(data){
+  gantt.innerHTML=`<tr><th>Description</th><th>Start</th><th>End</th><th>Status</th><th>Progress</th></tr>`;
+  data.forEach(d=>{
+    gantt.innerHTML+=`
+    <tr class="${d.critical?'critical':''}">
+      <td>${d.description}</td>
+      <td>${d.start.toISOString().slice(0,10)}</td>
+      <td>${d.end.toISOString().slice(0,10)}</td>
+      <td class="status-${d.status.replace(' ','\\ ')}">${d.status}</td>
+      <td>
+        ${d.progress}% 
+        <div class="progress-bar">
+          <div class="progress-fill" style="width:${d.progress}%"></div>
+        </div>
+      </td>
+    </tr>`;
+  });
+}
+
+/* ===== EARNED VALUE (SPI & CPI) ===== */
+function calcEVM(data){
+  let PV=0,EV=0,AC=0;
+  data.forEach(d=>{
+    PV+=d.plannedCost*(d.weight/100);
+    EV+=d.plannedCost*(d.progress/100);
+    AC+=d.actualCost;
+  });
+  spi.innerText=(EV/PV).toFixed(2);
+  cpi.innerText=(EV/AC).toFixed(2);
+}
+</script>
+
+</body>
+</html>
